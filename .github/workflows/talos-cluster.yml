@@ -28,9 +28,15 @@ jobs:
 
       - name: Collect diagnostics on failure
         if: failure()
+        env:
+          KUBECONFIG: ${{ github.workspace }}/_out/kubeconfig
+          TALOSCONFIG: ${{ github.workspace }}/_out/talosconfig
         run: |
           kubectl get nodes -o wide || true
           kubectl get pods -A -o wide || true
+          kubectl -n demo get svc,endpointslices -o wide || true
+          kubectl -n kube-system logs -l k8s-app=kube-proxy --tail=50 --prefix || true
+          kubectl -n kube-system logs -l k8s-app=flannel --tail=50 --prefix || true
           docker ps -a || true
 
       - name: Destroy cluster
