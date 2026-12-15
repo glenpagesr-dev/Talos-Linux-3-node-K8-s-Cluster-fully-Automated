@@ -38,7 +38,7 @@ read -r -a WEB_POD_IPS <<< "$(kubectl -n demo get pods -l app=web -o jsonpath='{
 kubectl -n demo delete pod curl-check --ignore-not-found --wait >/dev/null
 # shellcheck disable=SC2016  # $@ and $ip expand inside the pod, not here
 kubectl -n demo run curl-check --restart=Never --image="${CURL_IMAGE}" \
-  --overrides="${POD_SECURITY}" --command -- sh -c '
+  --override-type=strategic --overrides="${POD_SECURITY}" --command -- sh -c '
     for ip in "$@"; do
       echo "pod ${ip}:8080 -> $(curl -sS -o /dev/null -w "%{http_code}" --max-time 5 "http://${ip}:8080/" 2>&1)"
     done
