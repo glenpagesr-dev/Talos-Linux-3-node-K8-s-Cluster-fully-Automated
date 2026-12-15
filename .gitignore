@@ -1,0 +1,4 @@
+# Generated cluster credentials - never commit
+_out/
+talosconfig
+kubeconfig

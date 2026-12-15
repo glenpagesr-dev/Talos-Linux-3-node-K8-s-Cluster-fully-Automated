@@ -113,7 +113,7 @@ flowchart LR
 ## 📁 Repository Structure
 
 ```text
-talos-3-node-cluster/
+Talos-Linux-3-node-K8-s-Cluster-fully-Automated/
 ├── .github/
 │   └── workflows/
 │       └── talos-cluster.yml        # CI: deploy → verify → destroy on every push
@@ -143,9 +143,23 @@ talos-3-node-cluster/
 
 ### Local workstation
 
-- [ ] Linux, macOS, or Windows with WSL2
-- [ ] At least **2 CPU cores** and **6 GB free RAM** (each node is limited to 2 GiB by default)
-- [ ] `make` installed
+- [ ] Built and tested for an **Ubuntu VM** (Linux, macOS, or Windows with WSL2 also work)
+- [ ] At least **2 CPU cores** and **6 GB free RAM** for the VM (each node is limited to 2 GiB by default)
+- [ ] `make` and `curl` installed
+
+### Ubuntu VM setup
+
+All three nodes run as Docker containers on this one VM, so Docker is the only runtime needed.
+
+```bash
+sudo apt-get update && sudo apt-get install -y make curl
+curl -fsSL https://get.docker.com | sudo sh   # Docker Engine (official convenience script)
+sudo usermod -aG docker "$USER"               # run docker without sudo
+newgrp docker                                  # or log out and back in
+docker info >/dev/null && echo "Docker is ready"
+```
+
+> ℹ️ Run `make up` as your normal user, not with `sudo`. talosctl keeps cluster state in `~/.talos/clusters`, so mixing `sudo` and non-`sudo` runs splits the state between two home folders.
 
 ### Software
 
@@ -185,6 +199,8 @@ WORKERS="${WORKERS:-2}"                      # 1 control plane + 2 workers = 3 n
 # shellcheck disable=SC2034  # used by verify.sh
 EXPECTED_NODES=$((WORKERS + 1))
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-10m}"
+# shellcheck disable=SC2034  # used by deploy.sh and destroy.sh
+STATE_DIR="${HOME}/.talos/clusters/${CLUSTER_NAME}"   # talosctl's default --state location
 
 OUT_DIR="${ROOT_DIR}/_out"                   # generated credentials (git-ignored)
 export TALOSCONFIG="${OUT_DIR}/talosconfig"
@@ -288,7 +304,7 @@ talosctl cluster create docker \
   --talosconfig-destination "${TALOSCONFIG}"
 ```
 
-If the cluster already exists, this step is skipped. That makes the whole script **idempotent**.
+If the cluster already exists, this step is skipped. That makes the whole script **idempotent**. If an earlier create failed halfway, the script stops and asks you to run `make down` first, because `talosctl` refuses to reuse a leftover state directory.
 
 ### `scripts/deploy.sh`
 
@@ -306,6 +322,8 @@ mkdir -p "${OUT_DIR}"
 # 1. Create the cluster (skipped if it already exists)
 if cluster_exists; then
   log "Cluster '${CLUSTER_NAME}' already exists - skipping create"
+elif [[ -d "${STATE_DIR}" ]]; then
+  fail "Found leftover state from a failed create in ${STATE_DIR} - run 'make down' first"
 else
   log "Creating Talos cluster '${CLUSTER_NAME}' (1 control plane + ${WORKERS} workers)"
   talosctl cluster create docker \
@@ -597,7 +615,7 @@ all: up verify ## Deploy, then verify
 
 ## 🧹 Phase 8 — Teardown
 
-`make down` removes the Docker containers and network, then deletes the generated credentials. Running it twice is safe.
+`make down` removes the Docker containers and network, then deletes the generated credentials. It also cleans up a cluster whose creation failed halfway, which `talosctl cluster destroy` cannot remove on its own. Running it twice is safe.
 
 ### `scripts/destroy.sh`
 
@@ -612,6 +630,14 @@ if cluster_exists; then
   log "Destroying cluster '${CLUSTER_NAME}'"
   talosctl cluster destroy --name "${CLUSTER_NAME}"
   ok "Cluster destroyed"
+elif [[ -d "${STATE_DIR}" ]] || [[ -n "$(docker ps -aq --filter "label=talos.cluster.name=${CLUSTER_NAME}")" ]]; then
+  # A failed create can leave containers, a network, and a state directory
+  # without a usable state.yaml; `talosctl cluster destroy` cannot remove those.
+  log "Cleaning up partially created cluster '${CLUSTER_NAME}'"
+  docker ps -aq --filter "label=talos.cluster.name=${CLUSTER_NAME}" | xargs -r docker rm -f >/dev/null
+  docker network ls -q --filter "label=talos.cluster.name=${CLUSTER_NAME}" | xargs -r docker network rm >/dev/null
+  rm -rf "${STATE_DIR}"
+  ok "Partial cluster removed"
 else
   log "Cluster '${CLUSTER_NAME}' not found - nothing to destroy"
 fi
@@ -634,8 +660,8 @@ kubeconfig
 ## ▶️ Quick Start
 
 ```bash
-git clone https://github.com/glenpagesr-dev/talos-3-node-cluster.git
-cd talos-3-node-cluster
+git clone https://github.com/glenpagesr-dev/Talos-Linux-3-node-K8-s-Cluster-fully-Automated.git
+cd Talos-Linux-3-node-K8-s-Cluster-fully-Automated
 chmod +x scripts/*.sh
 
 make up       # deploy cluster + workload  (a few minutes)
@@ -732,6 +758,7 @@ talosctl logs kubelet --nodes 10.5.0.3   # service logs through the API
 | `--controlplanes` flag not accepted | The Docker provisioner always creates one control plane | Use `--workers 2` for 3 nodes; use the QEMU provisioner for multiple control planes |
 | Patch flag name differs between commands | `gen config` uses `--config-patch-control-plane`; `cluster create docker` uses `--config-patch-controlplanes` | Use the flag name for the command you are running |
 | Script thought a missing cluster existed | `talosctl cluster show` exits `0` even when the cluster does not exist | Check that a control plane IP is listed instead of checking the exit code |
+| `state directory ... already exists` after a failed `make up` | A failed create leaves a state directory and Docker network without a `state.yaml`, so `talosctl cluster destroy` cannot remove them | `make down` removes the leftover containers, network, and state directory by their `talos.cluster.name` label |
 | `node-role.kubernetes.io/worker` label rejected in the patch | Kubernetes NodeRestriction blocks kubelets from self-assigning role labels | Use a custom `tier` label in Talos; apply the role label with `kubectl` |
 | `Cannot connect to the Docker daemon` on macOS | Docker Desktop socket path | `sudo ln -s "$HOME/.docker/run/docker.sock" /var/run/docker.sock` |
 
