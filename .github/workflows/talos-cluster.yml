@@ -37,6 +37,7 @@ jobs:
           kubectl -n demo get svc,endpointslices -o wide || true
           kubectl -n kube-system logs -l k8s-app=kube-proxy --tail=50 --prefix || true
           kubectl -n kube-system logs -l k8s-app=flannel --tail=50 --prefix || true
+          talosctl dmesg --nodes 10.5.0.2,10.5.0.3,10.5.0.4 2>/dev/null | grep -iE 'checksum|vxlan|flannel|nf_tables|conntrack|drop' | tail -40 || true
           docker ps -a || true
 
       - name: Destroy cluster

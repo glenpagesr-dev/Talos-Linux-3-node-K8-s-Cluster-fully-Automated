@@ -42,6 +42,9 @@ kubectl -n demo run curl-check --restart=Never --image="${CURL_IMAGE}" \
     for ip in "$@"; do
       echo "pod ${ip}:8080 -> $(curl -sS -o /dev/null -w "%{http_code}" --max-time 5 "http://${ip}:8080/" 2>&1)"
     done
+    for i in 1 2 3 4 5 6; do
+      echo "service try ${i} $(date +%T) -> $(curl -sS -o /dev/null -w "%{http_code}" --max-time 3 http://web/ 2>&1)"
+    done
     curl -fsS --max-time 10 http://web/' sh "${WEB_POD_IPS[@]}" >/dev/null
 
 PHASE=""
@@ -59,6 +62,7 @@ if [[ "${PHASE}" != "Succeeded" ]] || ! grep -q "Talos" <<< "${PAGE}"; then
   kubectl -n demo get endpointslices -l kubernetes.io/service-name=web -o wide >&2 || true
   fail "Could not reach Service 'web' (see output above)"
 fi
+grep -E '^(pod|service try)' <<< "${PAGE}" | sed 's/^/       /'
 ok "Service 'web' responded over HTTP (tested from ${CURL_NODE})"
 
 ok "All checks passed"
