@@ -20,6 +20,12 @@ jobs:
       - name: Install kubectl
         uses: azure/setup-kubectl@v4
 
+      - name: Load br_netfilter on the host
+        run: |
+          echo "before: $(lsmod | grep -c '^br_netfilter' || true) module(s), $(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || echo 'no sysctl')"
+          sudo modprobe br_netfilter
+          echo "after:  $(lsmod | grep -c '^br_netfilter' || true) module(s), bridge-nf-call-iptables=$(cat /proc/sys/net/bridge/bridge-nf-call-iptables)"
+
       - name: Deploy cluster
         run: make up
 

@@ -127,7 +127,6 @@ Talos-Linux-3-node-K8-s-Cluster-fully-Automated/
 │   └── demo-app.yaml                # Namespace, ConfigMap, Deployment, Service
 ├── patches/
 │   ├── controlplane-labels.yaml     # Talos machine-config patch (control plane)
-│   ├── kube-proxy-iptables.yaml     # Talos patch: kube-proxy in iptables mode
 │   └── worker-labels.yaml           # Talos machine-config patch (workers)
 ├── scripts/
 │   ├── env.sh                       # Shared settings and helper functions
@@ -163,6 +162,8 @@ sudo apt-get update && sudo apt-get install -y make curl
 curl -fsSL https://get.docker.com | sudo sh   # Docker Engine (official convenience script)
 sudo usermod -aG docker "$USER"               # run docker without sudo
 newgrp docker                                  # or log out and back in
+sudo modprobe br_netfilter                     # needed by Flannel inside the Talos containers
+echo br_netfilter | sudo tee /etc/modules-load.d/br_netfilter.conf   # load it on every boot
 docker info >/dev/null && echo "Docker is ready"
 ```
 
@@ -251,6 +252,13 @@ done
 docker info >/dev/null 2>&1 || fail "Docker daemon is not running"
 ok "Docker daemon is running"
 
+# Flannel inside the Talos containers needs the HOST kernel's br_netfilter
+# module, or replies from a pod on the same node bypass Service NAT and
+# in-cluster Service calls time out. Containers cannot load host modules.
+[[ "$(uname -s)" != "Linux" ]] || [[ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]] \
+  || fail "Host kernel module br_netfilter is not loaded - run: sudo modprobe br_netfilter"
+ok "br_netfilter is available"
+
 log "talosctl $(talosctl version --client --short 2>/dev/null | tail -1)"
 log "kubectl $(kubectl version --client 2>/dev/null | head -1)"
 ok "Preflight passed"
@@ -285,20 +293,6 @@ labels:
   tier: worker
 ```
 
-### `patches/kube-proxy-iptables.yaml`
-
-```yaml
-# Talos machine-config patch applied to the CONTROL PLANE (it renders the
-# kube-proxy DaemonSet for the whole cluster).
-# Runs kube-proxy in iptables mode. In nftables mode, kube-proxy inside the
-# Docker-based Talos nodes logs "Failed to list existing sets" at startup and
-# some Service traffic to pods on other nodes is dropped.
-apiVersion: v1alpha1
-kind: KubeProxyConfig
-config:
-  mode: iptables
-```
-
 ### Validate patches offline (no cluster needed)
 
 ```bash
@@ -321,7 +315,6 @@ talosctl cluster create docker \
   --name "${CLUSTER_NAME}" \
   --workers "${WORKERS}" \
   --config-patch-controlplanes "@patches/controlplane-labels.yaml" \
-  --config-patch-controlplanes "@patches/kube-proxy-iptables.yaml" \
   --config-patch-workers "@patches/worker-labels.yaml" \
   --talosconfig-destination "${TALOSCONFIG}"
 ```
@@ -352,7 +345,6 @@ else
     --name "${CLUSTER_NAME}" \
     --workers "${WORKERS}" \
     --config-patch-controlplanes "@${ROOT_DIR}/patches/controlplane-labels.yaml" \
-    --config-patch-controlplanes "@${ROOT_DIR}/patches/kube-proxy-iptables.yaml" \
     --config-patch-workers "@${ROOT_DIR}/patches/worker-labels.yaml" \
     --talosconfig-destination "${TALOSCONFIG}"
   ok "Cluster created"
@@ -626,6 +618,12 @@ jobs:
       - name: Install kubectl
         uses: azure/setup-kubectl@v4
 
+      - name: Load br_netfilter on the host
+        run: |
+          echo "before: $(lsmod | grep -c '^br_netfilter' || true) module(s), $(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || echo 'no sysctl')"
+          sudo modprobe br_netfilter
+          echo "after:  $(lsmod | grep -c '^br_netfilter' || true) module(s), bridge-nf-call-iptables=$(cat /proc/sys/net/bridge/bridge-nf-call-iptables)"
+
       - name: Deploy cluster
         run: make up
 
@@ -819,7 +817,7 @@ talosctl logs kubelet --nodes 10.5.0.3   # service logs through the API
 | Patch flag name differs between commands | `gen config` uses `--config-patch-control-plane`; `cluster create docker` uses `--config-patch-controlplanes` | Use the flag name for the command you are running |
 | Script thought a missing cluster existed | `talosctl cluster show` exits `0` even when the cluster does not exist | Check that a control plane IP is listed instead of checking the exit code |
 | `state directory ... already exists` after a failed `make up` | A failed create leaves a state directory and Docker network without a `state.yaml`, so `talosctl cluster destroy` cannot remove them | `make down` removes the leftover containers, network, and state directory by their `talos.cluster.name` label |
-| `curl http://web/` sometimes times out, but each pod answers on its own IP | kube-proxy in nftables mode (the default) logs `Failed to list existing sets` inside the Docker-based nodes, and some Service traffic to pods on other nodes is dropped | `patches/kube-proxy-iptables.yaml` switches kube-proxy to iptables mode |
+| `curl http://web/` sometimes times out, but each pod answers on its own IP | The host kernel's `br_netfilter` module is not loaded, so a reply from a pod on the same node skips Service NAT (see the [Talos Docker docs](https://docs.siderolabs.com/talos/v1.14/platform-specific-installations/local-platforms/docker)) | `sudo modprobe br_netfilter` on the host; `preflight.sh` checks for it |
 | `node-role.kubernetes.io/worker` label rejected in the patch | Kubernetes NodeRestriction blocks kubelets from self-assigning role labels | Use a custom `tier` label in Talos; apply the role label with `kubectl` |
 | `Cannot connect to the Docker daemon` on macOS | Docker Desktop socket path | `sudo ln -s "$HOME/.docker/run/docker.sock" /var/run/docker.sock` |
 

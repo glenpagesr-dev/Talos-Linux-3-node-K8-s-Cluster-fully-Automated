@@ -19,7 +19,6 @@ else
     --name "${CLUSTER_NAME}" \
     --workers "${WORKERS}" \
     --config-patch-controlplanes "@${ROOT_DIR}/patches/controlplane-labels.yaml" \
-    --config-patch-controlplanes "@${ROOT_DIR}/patches/kube-proxy-iptables.yaml" \
     --config-patch-workers "@${ROOT_DIR}/patches/worker-labels.yaml" \
     --talosconfig-destination "${TALOSCONFIG}"
   ok "Cluster created"
