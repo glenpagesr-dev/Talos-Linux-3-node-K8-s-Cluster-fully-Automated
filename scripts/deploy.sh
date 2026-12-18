@@ -38,6 +38,20 @@ talosctl health \
   --wait-timeout "${HEALTH_TIMEOUT}"
 ok "Talos health checks passed"
 
+# 2b. Work around dropped Service traffic between nodes. With flannel's VXLAN
+# backend inside Docker, NAT'd packets (Pod -> ClusterIP -> Pod on another
+# node) leave with bad checksums and are silently dropped, while direct
+# Pod -> Pod traffic works. Turning off TX checksum offload on flannel.1 fixes
+# it. A short-lived helper container joins each node's network namespace from
+# the Docker host, so nothing is changed inside Talos itself.
+log "Disabling TX checksum offload on flannel.1 (VXLAN workaround)"
+for node in $(docker ps --filter "label=talos.cluster.name=${CLUSTER_NAME}" --format '{{.Names}}'); do
+  docker run --rm --network "container:${node}" --cap-add NET_ADMIN "${NET_TOOLS_IMAGE}" \
+    ethtool -K flannel.1 tx off >/dev/null \
+    || fail "Could not disable checksum offload on ${node}"
+  ok "${node}: flannel.1 TX checksum offload off"
+done
+
 # 3. Pull a dedicated kubeconfig into _out/ (does not touch ~/.kube/config)
 talosctl kubeconfig "${KUBECONFIG}" --nodes "${CP_IP}" --merge=false --force
 ok "kubeconfig written to ${KUBECONFIG}"

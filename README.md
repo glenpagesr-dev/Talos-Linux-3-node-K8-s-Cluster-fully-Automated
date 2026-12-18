@@ -205,6 +205,7 @@ WORKERS="${WORKERS:-2}"                      # 1 control plane + 2 workers = 3 n
 # shellcheck disable=SC2034  # used by verify.sh
 EXPECTED_NODES=$((WORKERS + 1))
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-10m}"
+NET_TOOLS_IMAGE="${NET_TOOLS_IMAGE:-nicolaka/netshoot:v0.17}"   # ships ethtool, for the flannel VXLAN workaround
 # shellcheck disable=SC2034  # used by deploy.sh and destroy.sh
 STATE_DIR="${HOME}/.talos/clusters/${CLUSTER_NAME}"   # talosctl's default --state location
 
@@ -354,6 +355,20 @@ talosctl health \
   --worker-nodes "${WORKER_IPS}" \
   --wait-timeout "${HEALTH_TIMEOUT}"
 ok "Talos health checks passed"
+
+# 2b. Work around dropped Service traffic between nodes. With flannel's VXLAN
+# backend inside Docker, NAT'd packets (Pod -> ClusterIP -> Pod on another
+# node) leave with bad checksums and are silently dropped, while direct
+# Pod -> Pod traffic works. Turning off TX checksum offload on flannel.1 fixes
+# it. A short-lived helper container joins each node's network namespace from
+# the Docker host, so nothing is changed inside Talos itself.
+log "Disabling TX checksum offload on flannel.1 (VXLAN workaround)"
+for node in $(docker ps --filter "label=talos.cluster.name=${CLUSTER_NAME}" --format '{{.Names}}'); do
+  docker run --rm --network "container:${node}" --cap-add NET_ADMIN "${NET_TOOLS_IMAGE}" \
+    ethtool -K flannel.1 tx off >/dev/null \
+    || fail "Could not disable checksum offload on ${node}"
+  ok "${node}: flannel.1 TX checksum offload off"
+done
 
 # 3. Pull a dedicated kubeconfig into _out/ (does not touch ~/.kube/config)
 talosctl kubeconfig "${KUBECONFIG}" --nodes "${CP_IP}" --merge=false --force
@@ -538,12 +553,42 @@ NOT_ON_WORKERS=$(kubectl -n demo get pods -l app=web -o jsonpath='{range .items[
 [[ "${NOT_ON_WORKERS}" -eq 0 ]] || fail "${NOT_ON_WORKERS} demo pod(s) not on worker nodes"
 ok "Demo pods scheduled on worker nodes"
 
-# Check 5: the Service answers HTTP from inside the cluster
-PAGE=$(kubectl -n demo run curl-check --rm -i --restart=Never --quiet \
-  --image=curlimages/curl:8.11.1 -- curl -fsS --max-time 10 http://web/) \
-  || fail "Could not reach Service 'web'"
-grep -q "Talos" <<< "${PAGE}" || fail "Service did not return the expected page"
-ok "Service 'web' responded over HTTP"
+# Check 5: the Service answers HTTP from inside the cluster.
+# A one-off curl pod calls the Service, then each web pod directly, so a
+# failure shows whether Service routing or pod-to-pod networking is broken.
+CURL_IMAGE="curlimages/curl:8.11.1"
+POD_SECURITY='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":100,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"curl-check","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+read -r -a WEB_POD_IPS <<< "$(kubectl -n demo get pods -l app=web -o jsonpath='{.items[*].status.podIP}')"
+
+kubectl -n demo delete pod curl-check --ignore-not-found --wait >/dev/null
+# shellcheck disable=SC2016  # $@ and $ip expand inside the pod, not here
+kubectl -n demo run curl-check --restart=Never --image="${CURL_IMAGE}" \
+  --override-type=strategic --overrides="${POD_SECURITY}" --command -- sh -c '
+    for ip in "$@"; do
+      echo "pod ${ip}:8080 -> $(curl -sS -o /dev/null -w "%{http_code}" --max-time 5 "http://${ip}:8080/" 2>&1)"
+    done
+    for i in 1 2 3 4 5 6; do
+      echo "service try ${i} $(date +%T) -> $(curl -sS -o /dev/null -w "%{http_code}" --max-time 3 http://web/ 2>&1)"
+    done
+    curl -fsS --max-time 10 http://web/' sh "${WEB_POD_IPS[@]}" >/dev/null
+
+PHASE=""
+for _ in $(seq 1 60); do
+  PHASE=$(kubectl -n demo get pod curl-check -o jsonpath='{.status.phase}')
+  [[ "${PHASE}" == "Succeeded" || "${PHASE}" == "Failed" ]] && break
+  sleep 2
+done
+CURL_NODE=$(kubectl -n demo get pod curl-check -o jsonpath='{.spec.nodeName}')
+PAGE=$(kubectl -n demo logs curl-check 2>&1 || true)
+kubectl -n demo delete pod curl-check --ignore-not-found --wait=false >/dev/null
+
+if [[ "${PHASE}" != "Succeeded" ]] || ! grep -q "Talos" <<< "${PAGE}"; then
+  printf '%s\n' "curl pod ran on ${CURL_NODE:-unknown} (phase ${PHASE:-unknown}); output:" "${PAGE}" >&2
+  kubectl -n demo get endpointslices -l kubernetes.io/service-name=web -o wide >&2 || true
+  fail "Could not reach Service 'web' (see output above)"
+fi
+grep -E '^(pod|service try)' <<< "${PAGE}" | sed 's/^/       /'
+ok "Service 'web' responded over HTTP (tested from ${CURL_NODE})"
 
 ok "All checks passed"
 ```
@@ -587,9 +632,16 @@ jobs:
 
       - name: Collect diagnostics on failure
         if: failure()
+        env:
+          KUBECONFIG: ${{ github.workspace }}/_out/kubeconfig
+          TALOSCONFIG: ${{ github.workspace }}/_out/talosconfig
         run: |
           kubectl get nodes -o wide || true
           kubectl get pods -A -o wide || true
+          kubectl -n demo get svc,endpointslices -o wide || true
+          kubectl -n kube-system logs -l k8s-app=kube-proxy --tail=50 --prefix || true
+          kubectl -n kube-system logs -l k8s-app=flannel --tail=50 --prefix || true
+          talosctl dmesg --nodes 10.5.0.2,10.5.0.3,10.5.0.4 2>/dev/null | grep -iE 'checksum|vxlan|flannel|nf_tables|conntrack|drop' | tail -40 || true
           docker ps -a || true
 
       - name: Destroy cluster
@@ -765,6 +817,7 @@ talosctl logs kubelet --nodes 10.5.0.3   # service logs through the API
 | Patch flag name differs between commands | `gen config` uses `--config-patch-control-plane`; `cluster create docker` uses `--config-patch-controlplanes` | Use the flag name for the command you are running |
 | Script thought a missing cluster existed | `talosctl cluster show` exits `0` even when the cluster does not exist | Check that a control plane IP is listed instead of checking the exit code |
 | `state directory ... already exists` after a failed `make up` | A failed create leaves a state directory and Docker network without a `state.yaml`, so `talosctl cluster destroy` cannot remove them | `make down` removes the leftover containers, network, and state directory by their `talos.cluster.name` label |
+| `curl http://web/` times out but each pod answers on its own IP | flannel's VXLAN backend inside Docker sends NAT'd Service traffic between nodes with bad checksums, so the other node drops it | `deploy.sh` turns off TX checksum offload on `flannel.1` in every node from the Docker host (`ethtool -K flannel.1 tx off`) |
 | `node-role.kubernetes.io/worker` label rejected in the patch | Kubernetes NodeRestriction blocks kubelets from self-assigning role labels | Use a custom `tier` label in Talos; apply the role label with `kubectl` |
 | `Cannot connect to the Docker daemon` on macOS | Docker Desktop socket path | `sudo ln -s "$HOME/.docker/run/docker.sock" /var/run/docker.sock` |
 
