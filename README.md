@@ -15,7 +15,7 @@
 
 > 🔗 **[Project walkthrough video](ADD-YOUR-LOOM-LINK-HERE)**
 
-In this video, I deploy a 3-node Kubernetes cluster on Talos Linux, fully automated with one command.
+In this video, I deploy a 3-node Kubernetes cluster on Talos Linux. The entire deployment runs with one command.
 
 Talos is an operating system built only for Kubernetes. It has no SSH and no shell, and every node is managed through an API secured with mutual TLS. That means no one can log in and hand-edit a server, so nodes can't drift apart and the attack surface is much smaller.
 
