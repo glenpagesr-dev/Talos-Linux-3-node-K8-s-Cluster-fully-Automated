@@ -1,0 +1,51 @@
+name: Talos 3-Node Cluster
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  deploy-verify-destroy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install talosctl
+        run: curl -sL https://talos.dev/install | sh
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Load br_netfilter on the host
+        run: |
+          echo "before: $(lsmod | grep -c '^br_netfilter' || true) module(s), $(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || echo 'no sysctl')"
+          sudo modprobe br_netfilter
+          echo "after:  $(lsmod | grep -c '^br_netfilter' || true) module(s), bridge-nf-call-iptables=$(cat /proc/sys/net/bridge/bridge-nf-call-iptables)"
+
+      - name: Deploy cluster
+        run: make up
+
+      - name: Verify cluster
+        run: make verify
+
+      - name: Collect diagnostics on failure
+        if: failure()
+        env:
+          KUBECONFIG: ${{ github.workspace }}/_out/kubeconfig
+          TALOSCONFIG: ${{ github.workspace }}/_out/talosconfig
+        run: |
+          kubectl get nodes -o wide || true
+          kubectl get pods -A -o wide || true
+          kubectl -n demo get svc,endpointslices -o wide || true
+          kubectl -n kube-system logs -l k8s-app=kube-proxy --tail=50 --prefix || true
+          kubectl -n kube-system logs -l k8s-app=flannel --tail=50 --prefix || true
+          talosctl dmesg --nodes 10.5.0.2,10.5.0.3,10.5.0.4 2>/dev/null | grep -iE 'checksum|vxlan|flannel|nf_tables|conntrack|drop' | tail -40 || true
+          docker ps -a || true
+
+      - name: Destroy cluster
+        if: always()
+        run: make down

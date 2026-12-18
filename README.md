@@ -15,6 +15,12 @@
 
 > 🔗 **[Project walkthrough video](ADD-YOUR-LOOM-LINK-HERE)**
 
+In this video, I deploy a 3-node Kubernetes cluster on Talos Linux. The entire deployment runs with one command.
+
+Talos is an operating system built only for Kubernetes. It has no SSH and no shell, and every node is managed through an API secured with mutual TLS. That means no one can log in and hand-edit a server, so nodes can't drift apart and the attack surface is much smaller.
+
+I deploy the cluster, deploy the hardened demo app, verify everything automatically, and then tear it all down.
+
 ---
 
 ## 📋 Project Overview
@@ -113,7 +119,7 @@ flowchart LR
 ## 📁 Repository Structure
 
 ```text
-talos-3-node-cluster/
+Talos-Linux-3-node-K8-s-Cluster-fully-Automated/
 ├── .github/
 │   └── workflows/
 │       └── talos-cluster.yml        # CI: deploy → verify → destroy on every push
@@ -143,9 +149,25 @@ talos-3-node-cluster/
 
 ### Local workstation
 
-- [ ] Linux, macOS, or Windows with WSL2
-- [ ] At least **2 CPU cores** and **6 GB free RAM** (each node is limited to 2 GiB by default)
-- [ ] `make` installed
+- [ ] Built and tested for an **Ubuntu VM** (Linux, macOS, or Windows with WSL2 also work)
+- [ ] At least **2 CPU cores** and **6 GB free RAM** for the VM (each node is limited to 2 GiB by default)
+- [ ] `make` and `curl` installed
+
+### Ubuntu VM setup
+
+All three nodes run as Docker containers on this one VM, so Docker is the only runtime needed.
+
+```bash
+sudo apt-get update && sudo apt-get install -y make curl
+curl -fsSL https://get.docker.com | sudo sh   # Docker Engine (official convenience script)
+sudo usermod -aG docker "$USER"               # run docker without sudo
+newgrp docker                                  # or log out and back in
+sudo modprobe br_netfilter                     # needed by Flannel inside the Talos containers
+echo br_netfilter | sudo tee /etc/modules-load.d/br_netfilter.conf   # load it on every boot
+docker info >/dev/null && echo "Docker is ready"
+```
+
+> ℹ️ Run `make up` as your normal user, not with `sudo`. talosctl keeps cluster state in `~/.talos/clusters`, so mixing `sudo` and non-`sudo` runs splits the state between two home folders.
 
 ### Software
 
@@ -185,6 +207,8 @@ WORKERS="${WORKERS:-2}"                      # 1 control plane + 2 workers = 3 n
 # shellcheck disable=SC2034  # used by verify.sh
 EXPECTED_NODES=$((WORKERS + 1))
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-10m}"
+# shellcheck disable=SC2034  # used by deploy.sh and destroy.sh
+STATE_DIR="${HOME}/.talos/clusters/${CLUSTER_NAME}"   # talosctl's default --state location
 
 OUT_DIR="${ROOT_DIR}/_out"                   # generated credentials (git-ignored)
 export TALOSCONFIG="${OUT_DIR}/talosconfig"
@@ -227,6 +251,13 @@ done
 
 docker info >/dev/null 2>&1 || fail "Docker daemon is not running"
 ok "Docker daemon is running"
+
+# Flannel inside the Talos containers needs the HOST kernel's br_netfilter
+# module, or replies from a pod on the same node bypass Service NAT and
+# in-cluster Service calls time out. Containers cannot load host modules.
+[[ "$(uname -s)" != "Linux" ]] || [[ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]] \
+  || fail "Host kernel module br_netfilter is not loaded - run: sudo modprobe br_netfilter"
+ok "br_netfilter is available"
 
 log "talosctl $(talosctl version --client --short 2>/dev/null | tail -1)"
 log "kubectl $(kubectl version --client 2>/dev/null | head -1)"
@@ -288,7 +319,7 @@ talosctl cluster create docker \
   --talosconfig-destination "${TALOSCONFIG}"
 ```
 
-If the cluster already exists, this step is skipped. That makes the whole script **idempotent**.
+If the cluster already exists, this step is skipped. That makes the whole script **idempotent**. If an earlier create failed halfway, the script stops and asks you to run `make down` first, because `talosctl` refuses to reuse a leftover state directory.
 
 ### `scripts/deploy.sh`
 
@@ -306,6 +337,8 @@ mkdir -p "${OUT_DIR}"
 # 1. Create the cluster (skipped if it already exists)
 if cluster_exists; then
   log "Cluster '${CLUSTER_NAME}' already exists - skipping create"
+elif [[ -d "${STATE_DIR}" ]]; then
+  fail "Found leftover state from a failed create in ${STATE_DIR} - run 'make down' first"
 else
   log "Creating Talos cluster '${CLUSTER_NAME}' (1 control plane + ${WORKERS} workers)"
   talosctl cluster create docker \
@@ -514,12 +547,42 @@ NOT_ON_WORKERS=$(kubectl -n demo get pods -l app=web -o jsonpath='{range .items[
 [[ "${NOT_ON_WORKERS}" -eq 0 ]] || fail "${NOT_ON_WORKERS} demo pod(s) not on worker nodes"
 ok "Demo pods scheduled on worker nodes"
 
-# Check 5: the Service answers HTTP from inside the cluster
-PAGE=$(kubectl -n demo run curl-check --rm -i --restart=Never --quiet \
-  --image=curlimages/curl:8.11.1 -- curl -fsS --max-time 10 http://web/) \
-  || fail "Could not reach Service 'web'"
-grep -q "Talos" <<< "${PAGE}" || fail "Service did not return the expected page"
-ok "Service 'web' responded over HTTP"
+# Check 5: the Service answers HTTP from inside the cluster.
+# A one-off curl pod calls the Service, then each web pod directly, so a
+# failure shows whether Service routing or pod-to-pod networking is broken.
+CURL_IMAGE="curlimages/curl:8.11.1"
+POD_SECURITY='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":100,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"curl-check","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+read -r -a WEB_POD_IPS <<< "$(kubectl -n demo get pods -l app=web -o jsonpath='{.items[*].status.podIP}')"
+
+kubectl -n demo delete pod curl-check --ignore-not-found --wait >/dev/null
+# shellcheck disable=SC2016  # $@ and $ip expand inside the pod, not here
+kubectl -n demo run curl-check --restart=Never --image="${CURL_IMAGE}" \
+  --override-type=strategic --overrides="${POD_SECURITY}" --command -- sh -c '
+    for ip in "$@"; do
+      echo "pod ${ip}:8080 -> $(curl -sS -o /dev/null -w "%{http_code}" --max-time 5 "http://${ip}:8080/" 2>&1)"
+    done
+    for i in 1 2 3 4 5 6; do
+      echo "service try ${i} $(date +%T) -> $(curl -sS -o /dev/null -w "%{http_code}" --max-time 3 http://web/ 2>&1)"
+    done
+    curl -fsS --max-time 10 http://web/' sh "${WEB_POD_IPS[@]}" >/dev/null
+
+PHASE=""
+for _ in $(seq 1 60); do
+  PHASE=$(kubectl -n demo get pod curl-check -o jsonpath='{.status.phase}')
+  [[ "${PHASE}" == "Succeeded" || "${PHASE}" == "Failed" ]] && break
+  sleep 2
+done
+CURL_NODE=$(kubectl -n demo get pod curl-check -o jsonpath='{.spec.nodeName}')
+PAGE=$(kubectl -n demo logs curl-check 2>&1 || true)
+kubectl -n demo delete pod curl-check --ignore-not-found --wait=false >/dev/null
+
+if [[ "${PHASE}" != "Succeeded" ]] || ! grep -q "Talos" <<< "${PAGE}"; then
+  printf '%s\n' "curl pod ran on ${CURL_NODE:-unknown} (phase ${PHASE:-unknown}); output:" "${PAGE}" >&2
+  kubectl -n demo get endpointslices -l kubernetes.io/service-name=web -o wide >&2 || true
+  fail "Could not reach Service 'web' (see output above)"
+fi
+grep -E '^(pod|service try)' <<< "${PAGE}" | sed 's/^/       /'
+ok "Service 'web' responded over HTTP (tested from ${CURL_NODE})"
 
 ok "All checks passed"
 ```
@@ -555,6 +618,12 @@ jobs:
       - name: Install kubectl
         uses: azure/setup-kubectl@v4
 
+      - name: Load br_netfilter on the host
+        run: |
+          echo "before: $(lsmod | grep -c '^br_netfilter' || true) module(s), $(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || echo 'no sysctl')"
+          sudo modprobe br_netfilter
+          echo "after:  $(lsmod | grep -c '^br_netfilter' || true) module(s), bridge-nf-call-iptables=$(cat /proc/sys/net/bridge/bridge-nf-call-iptables)"
+
       - name: Deploy cluster
         run: make up
 
@@ -563,9 +632,16 @@ jobs:
 
       - name: Collect diagnostics on failure
         if: failure()
+        env:
+          KUBECONFIG: ${{ github.workspace }}/_out/kubeconfig
+          TALOSCONFIG: ${{ github.workspace }}/_out/talosconfig
         run: |
           kubectl get nodes -o wide || true
           kubectl get pods -A -o wide || true
+          kubectl -n demo get svc,endpointslices -o wide || true
+          kubectl -n kube-system logs -l k8s-app=kube-proxy --tail=50 --prefix || true
+          kubectl -n kube-system logs -l k8s-app=flannel --tail=50 --prefix || true
+          talosctl dmesg --nodes 10.5.0.2,10.5.0.3,10.5.0.4 2>/dev/null | grep -iE 'checksum|vxlan|flannel|nf_tables|conntrack|drop' | tail -40 || true
           docker ps -a || true
 
       - name: Destroy cluster
@@ -597,7 +673,7 @@ all: up verify ## Deploy, then verify
 
 ## 🧹 Phase 8 — Teardown
 
-`make down` removes the Docker containers and network, then deletes the generated credentials. Running it twice is safe.
+`make down` removes the Docker containers and network, then deletes the generated credentials. It also cleans up a cluster whose creation failed halfway, which `talosctl cluster destroy` cannot remove on its own. Running it twice is safe.
 
 ### `scripts/destroy.sh`
 
@@ -612,6 +688,14 @@ if cluster_exists; then
   log "Destroying cluster '${CLUSTER_NAME}'"
   talosctl cluster destroy --name "${CLUSTER_NAME}"
   ok "Cluster destroyed"
+elif [[ -d "${STATE_DIR}" ]] || [[ -n "$(docker ps -aq --filter "label=talos.cluster.name=${CLUSTER_NAME}")" ]]; then
+  # A failed create can leave containers, a network, and a state directory
+  # without a usable state.yaml; `talosctl cluster destroy` cannot remove those.
+  log "Cleaning up partially created cluster '${CLUSTER_NAME}'"
+  docker ps -aq --filter "label=talos.cluster.name=${CLUSTER_NAME}" | xargs -r docker rm -f >/dev/null
+  docker network ls -q --filter "label=talos.cluster.name=${CLUSTER_NAME}" | xargs -r docker network rm >/dev/null
+  rm -rf "${STATE_DIR}"
+  ok "Partial cluster removed"
 else
   log "Cluster '${CLUSTER_NAME}' not found - nothing to destroy"
 fi
@@ -634,8 +718,8 @@ kubeconfig
 ## ▶️ Quick Start
 
 ```bash
-git clone https://github.com/glenpagesr-dev/talos-3-node-cluster.git
-cd talos-3-node-cluster
+git clone https://github.com/glenpagesr-dev/Talos-Linux-3-node-K8-s-Cluster-fully-Automated.git
+cd Talos-Linux-3-node-K8-s-Cluster-fully-Automated
 chmod +x scripts/*.sh
 
 make up       # deploy cluster + workload  (a few minutes)
@@ -732,6 +816,8 @@ talosctl logs kubelet --nodes 10.5.0.3   # service logs through the API
 | `--controlplanes` flag not accepted | The Docker provisioner always creates one control plane | Use `--workers 2` for 3 nodes; use the QEMU provisioner for multiple control planes |
 | Patch flag name differs between commands | `gen config` uses `--config-patch-control-plane`; `cluster create docker` uses `--config-patch-controlplanes` | Use the flag name for the command you are running |
 | Script thought a missing cluster existed | `talosctl cluster show` exits `0` even when the cluster does not exist | Check that a control plane IP is listed instead of checking the exit code |
+| `state directory ... already exists` after a failed `make up` | A failed create leaves a state directory and Docker network without a `state.yaml`, so `talosctl cluster destroy` cannot remove them | `make down` removes the leftover containers, network, and state directory by their `talos.cluster.name` label |
+| `curl http://web/` sometimes times out, but each pod answers on its own IP | The host kernel's `br_netfilter` module is not loaded, so a reply from a pod on the same node skips Service NAT (see the [Talos Docker docs](https://docs.siderolabs.com/talos/v1.14/platform-specific-installations/local-platforms/docker)) | `sudo modprobe br_netfilter` on the host; `preflight.sh` checks for it |
 | `node-role.kubernetes.io/worker` label rejected in the patch | Kubernetes NodeRestriction blocks kubelets from self-assigning role labels | Use a custom `tier` label in Talos; apply the role label with `kubectl` |
 | `Cannot connect to the Docker daemon` on macOS | Docker Desktop socket path | `sudo ln -s "$HOME/.docker/run/docker.sock" /var/run/docker.sock` |
 

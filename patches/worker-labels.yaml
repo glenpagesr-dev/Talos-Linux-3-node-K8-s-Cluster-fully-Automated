@@ -1,0 +1,7 @@
+# Talos machine-config patch applied to WORKER nodes only.
+# Talos v1.14 uses multi-document config: node labels live in KubeNodeConfig.
+apiVersion: v1alpha1
+kind: KubeNodeConfig
+labels:
+  project: talos-demo
+  tier: worker

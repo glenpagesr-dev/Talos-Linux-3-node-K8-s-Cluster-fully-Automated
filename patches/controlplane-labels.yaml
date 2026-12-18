@@ -1,0 +1,6 @@
+# Talos machine-config patch applied to the CONTROL PLANE node only.
+apiVersion: v1alpha1
+kind: KubeNodeConfig
+labels:
+  project: talos-demo
+  tier: controlplane
