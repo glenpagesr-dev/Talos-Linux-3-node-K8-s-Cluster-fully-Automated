@@ -127,6 +127,7 @@ Talos-Linux-3-node-K8-s-Cluster-fully-Automated/
 │   └── demo-app.yaml                # Namespace, ConfigMap, Deployment, Service
 ├── patches/
 │   ├── controlplane-labels.yaml     # Talos machine-config patch (control plane)
+│   ├── kube-proxy-iptables.yaml     # Talos patch: kube-proxy in iptables mode
 │   └── worker-labels.yaml           # Talos machine-config patch (workers)
 ├── scripts/
 │   ├── env.sh                       # Shared settings and helper functions
@@ -205,7 +206,6 @@ WORKERS="${WORKERS:-2}"                      # 1 control plane + 2 workers = 3 n
 # shellcheck disable=SC2034  # used by verify.sh
 EXPECTED_NODES=$((WORKERS + 1))
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-10m}"
-NET_TOOLS_IMAGE="${NET_TOOLS_IMAGE:-nicolaka/netshoot:v0.17}"   # ships ethtool, for the flannel VXLAN workaround
 # shellcheck disable=SC2034  # used by deploy.sh and destroy.sh
 STATE_DIR="${HOME}/.talos/clusters/${CLUSTER_NAME}"   # talosctl's default --state location
 
@@ -285,6 +285,20 @@ labels:
   tier: worker
 ```
 
+### `patches/kube-proxy-iptables.yaml`
+
+```yaml
+# Talos machine-config patch applied to the CONTROL PLANE (it renders the
+# kube-proxy DaemonSet for the whole cluster).
+# Runs kube-proxy in iptables mode. In nftables mode, kube-proxy inside the
+# Docker-based Talos nodes logs "Failed to list existing sets" at startup and
+# some Service traffic to pods on other nodes is dropped.
+apiVersion: v1alpha1
+kind: KubeProxyConfig
+config:
+  mode: iptables
+```
+
 ### Validate patches offline (no cluster needed)
 
 ```bash
@@ -307,6 +321,7 @@ talosctl cluster create docker \
   --name "${CLUSTER_NAME}" \
   --workers "${WORKERS}" \
   --config-patch-controlplanes "@patches/controlplane-labels.yaml" \
+  --config-patch-controlplanes "@patches/kube-proxy-iptables.yaml" \
   --config-patch-workers "@patches/worker-labels.yaml" \
   --talosconfig-destination "${TALOSCONFIG}"
 ```
@@ -337,6 +352,7 @@ else
     --name "${CLUSTER_NAME}" \
     --workers "${WORKERS}" \
     --config-patch-controlplanes "@${ROOT_DIR}/patches/controlplane-labels.yaml" \
+    --config-patch-controlplanes "@${ROOT_DIR}/patches/kube-proxy-iptables.yaml" \
     --config-patch-workers "@${ROOT_DIR}/patches/worker-labels.yaml" \
     --talosconfig-destination "${TALOSCONFIG}"
   ok "Cluster created"
@@ -355,20 +371,6 @@ talosctl health \
   --worker-nodes "${WORKER_IPS}" \
   --wait-timeout "${HEALTH_TIMEOUT}"
 ok "Talos health checks passed"
-
-# 2b. Work around dropped Service traffic between nodes. With flannel's VXLAN
-# backend inside Docker, NAT'd packets (Pod -> ClusterIP -> Pod on another
-# node) leave with bad checksums and are silently dropped, while direct
-# Pod -> Pod traffic works. Turning off TX checksum offload on flannel.1 fixes
-# it. A short-lived helper container joins each node's network namespace from
-# the Docker host, so nothing is changed inside Talos itself.
-log "Disabling TX checksum offload on flannel.1 (VXLAN workaround)"
-for node in $(docker ps --filter "label=talos.cluster.name=${CLUSTER_NAME}" --format '{{.Names}}'); do
-  docker run --rm --network "container:${node}" --cap-add NET_ADMIN "${NET_TOOLS_IMAGE}" \
-    ethtool -K flannel.1 tx off >/dev/null \
-    || fail "Could not disable checksum offload on ${node}"
-  ok "${node}: flannel.1 TX checksum offload off"
-done
 
 # 3. Pull a dedicated kubeconfig into _out/ (does not touch ~/.kube/config)
 talosctl kubeconfig "${KUBECONFIG}" --nodes "${CP_IP}" --merge=false --force
@@ -817,7 +819,7 @@ talosctl logs kubelet --nodes 10.5.0.3   # service logs through the API
 | Patch flag name differs between commands | `gen config` uses `--config-patch-control-plane`; `cluster create docker` uses `--config-patch-controlplanes` | Use the flag name for the command you are running |
 | Script thought a missing cluster existed | `talosctl cluster show` exits `0` even when the cluster does not exist | Check that a control plane IP is listed instead of checking the exit code |
 | `state directory ... already exists` after a failed `make up` | A failed create leaves a state directory and Docker network without a `state.yaml`, so `talosctl cluster destroy` cannot remove them | `make down` removes the leftover containers, network, and state directory by their `talos.cluster.name` label |
-| `curl http://web/` times out but each pod answers on its own IP | flannel's VXLAN backend inside Docker sends NAT'd Service traffic between nodes with bad checksums, so the other node drops it | `deploy.sh` turns off TX checksum offload on `flannel.1` in every node from the Docker host (`ethtool -K flannel.1 tx off`) |
+| `curl http://web/` sometimes times out, but each pod answers on its own IP | kube-proxy in nftables mode (the default) logs `Failed to list existing sets` inside the Docker-based nodes, and some Service traffic to pods on other nodes is dropped | `patches/kube-proxy-iptables.yaml` switches kube-proxy to iptables mode |
 | `node-role.kubernetes.io/worker` label rejected in the patch | Kubernetes NodeRestriction blocks kubelets from self-assigning role labels | Use a custom `tier` label in Talos; apply the role label with `kubectl` |
 | `Cannot connect to the Docker daemon` on macOS | Docker Desktop socket path | `sudo ln -s "$HOME/.docker/run/docker.sock" /var/run/docker.sock` |
 

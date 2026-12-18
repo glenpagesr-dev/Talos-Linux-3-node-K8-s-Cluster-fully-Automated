@@ -9,7 +9,6 @@ WORKERS="${WORKERS:-2}"                      # 1 control plane + 2 workers = 3 n
 # shellcheck disable=SC2034  # used by verify.sh
 EXPECTED_NODES=$((WORKERS + 1))
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-10m}"
-NET_TOOLS_IMAGE="${NET_TOOLS_IMAGE:-nicolaka/netshoot:v0.17}"   # ships ethtool, for the flannel VXLAN workaround
 # shellcheck disable=SC2034  # used by deploy.sh and destroy.sh
 STATE_DIR="${HOME}/.talos/clusters/${CLUSTER_NAME}"   # talosctl's default --state location
 

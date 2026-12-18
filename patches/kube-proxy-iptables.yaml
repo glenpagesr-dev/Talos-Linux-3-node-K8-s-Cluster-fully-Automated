@@ -1,0 +1,9 @@
+# Talos machine-config patch applied to the CONTROL PLANE (it renders the
+# kube-proxy DaemonSet for the whole cluster).
+# Runs kube-proxy in iptables mode. In nftables mode, kube-proxy inside the
+# Docker-based Talos nodes logs "Failed to list existing sets" at startup and
+# some Service traffic to pods on other nodes is dropped.
+apiVersion: v1alpha1
+kind: KubeProxyConfig
+config:
+  mode: iptables
